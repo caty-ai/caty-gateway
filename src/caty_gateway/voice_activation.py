@@ -677,17 +677,29 @@ class VoiceActivationService:
             generating = self._generating
         filler_status = config.get("filler_effective_status", "legacy-unknown")
         pack_id = config.get("active_pack_id", "")
-        contract_version = self.inference_contract_version()
+        # State is read after pointer commits (activate/rollback/regenerate) and
+        # by read-only routes, so a rejected FISH_MODEL is reported, not raised.
+        try:
+            contract_version = self.inference_contract_version()
+            contract_error = None
+        except Exception:
+            contract_version = None
+            contract_error = "fish_model_invalid"
         active_text_version = None
         text_stale = False
         if pack_id:
-            resolved = self.registry.resolve(
-                pack_id,
-                active_provider=active["provider"],
-                active_reference_id=active["reference_id"],
-                expected_contract_version=contract_version,
-            )
-            resolved_status = resolved.get("status", "unavailable")
+            if contract_error:
+                # No managed pack can be proven to match an unresolvable
+                # contract, and filler_audio() serves none.
+                resolved_status = "unavailable"
+            else:
+                resolved = self.registry.resolve(
+                    pack_id,
+                    active_provider=active["provider"],
+                    active_reference_id=active["reference_id"],
+                    expected_contract_version=contract_version,
+                )
+                resolved_status = resolved.get("status", "unavailable")
             text_matches, active_text_version = self._pack_text_matches(
                 pack_id, effective_snapshot
             )
@@ -740,6 +752,7 @@ class VoiceActivationService:
             },
             "engine": engine,
             "inference_contract_version": contract_version,
+            "inference_contract_error": contract_error,
         }
 
     def filler_audio(self, config=None, *, kind=None):

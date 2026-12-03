@@ -1344,6 +1344,77 @@ class VoiceActivationHttpTest(unittest.TestCase):
                 status, _headers, _body = http_filler()
                 self.assertEqual(status, 200)
 
+    def test_invalid_fish_model_keeps_state_texts_and_rollback_truthful_over_http(self):
+        auth = {"Authorization": "Bearer member-secret"}
+        for bad in ("s2.1-pro-free", "totally-wrong"):
+            with self.subTest(fish_model=bad), \
+                    tempfile.TemporaryDirectory(prefix="invalid-fish-model-") as tmp, \
+                    mock.patch.dict(os.environ, {"CATY_CONFIG_DIR": tmp, "FISH_MODEL": ""}):
+                config = CountingConfig({"voice_id": "old-voice"})
+                registry = FakeRegistry(Path(tmp) / "test-member" / "filler-packs")
+                service = voice_activation.VoiceActivationService(
+                    config, FakeCatalog(), registry, member_id="test-member",
+                    synthesizer=lambda _text, _reference: b"ID3audio",
+                    inference_contract_version=fish_tts_contract.inference_contract_version,
+                    engine_truth=lambda: "fish",
+                )
+                cg._voice_activation_service = service
+                for version, ref in (("1", "voice-a"), ("2", "voice-b")):
+                    service.activate({
+                        "catalog_id": voice_catalog.make_catalog_id("all", ref, "v1"),
+                        "filler_policy": "require_matching",
+                    }, version)
+                self.assertEqual(config.get()["lkg_voice_reference_id"], "voice-a")
+                lkg_pack = config.get()["lkg_pack_id"]
+                self.assertTrue(lkg_pack)
+                writes = config.write_count
+
+                os.environ["FISH_MODEL"] = bad
+                with mock.patch.object(cg, "CONFIG", config):
+                    status, state = self.request("GET", "/tts/voice-state", headers=auth)
+                    self.assertEqual(status, 200)
+                    self.assertIsNone(state["inference_contract_version"])
+                    self.assertEqual(state["inference_contract_error"], "fish_model_invalid")
+                    self.assertEqual(state["filler"]["effective_status"], "unavailable")
+                    self.assertEqual(state["active"]["reference_id"], "voice-b")
+
+                    status, texts = self.request("GET", "/fillers:texts", headers=auth)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(texts["ok"])
+                    self.assertFalse(texts["text_stale"])
+
+                    status, body = self.request(
+                        "POST", "/tts/voice-activations", {"action": "rollback"},
+                        headers={**auth, "If-Match": "3"},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["action"], "rolled_back")
+                    self.assertEqual(body["state"]["active"]["reference_id"], "voice-a")
+                    self.assertEqual(body["state"]["config_version"], 4)
+                    self.assertIsNone(body["state"]["inference_contract_version"])
+                    self.assertEqual(
+                        body["state"]["inference_contract_error"], "fish_model_invalid"
+                    )
+                    self.assertEqual(
+                        body["state"]["filler"]["effective_status"], "unavailable"
+                    )
+                    self.assertEqual(config.write_count, writes + 1)
+                    self.assertEqual(config.get()["voice_reference_id"], "voice-a")
+                    self.assertEqual(config.get()["active_pack_id"], lkg_pack)
+
+                    status, _headers, raw = self.request_raw("GET", "/filler", headers=auth)
+                    self.assertEqual(status, 404)
+                    self.assertEqual(
+                        json.loads(raw)["filler_effective_status"], "unavailable"
+                    )
+
+                os.environ["FISH_MODEL"] = ""
+                healthy = service.state()
+                self.assertEqual(healthy["inference_contract_version"], "fish-tts-v1-s3-pro")
+                self.assertIsNone(healthy["inference_contract_error"])
+                self.assertEqual(healthy["filler"]["effective_status"], "ready")
+
     def test_filler_kind_http_empty_stale_unavailable_and_auth_shapes(self):
         auth = {"Authorization": "Bearer member-secret"}
         service = mock.Mock()
