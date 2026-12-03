@@ -304,6 +304,14 @@ class FishTTSTest(unittest.TestCase):
                 self.assertIn("Use s3-pro", message)
         self.assertNotIn("s2.1-pro-free", fish_tts_contract.SUPPORTED_MODELS)
 
+    def test_fish_model_rejections_use_dedicated_runtime_error_subclass(self):
+        self.assertTrue(issubclass(fish_tts_contract.FishModelError, RuntimeError))
+        for raw in ("totally-wrong", "S3-Pro", "speech-01-turbo", "s2.1-pro-free"):
+            with self.subTest(raw=raw):
+                with patched_environment(FISH_MODEL=raw):
+                    with self.assertRaises(fish_tts_contract.FishModelError):
+                        fish_tts_contract.resolve_model()
+
     def test_fish_model_contract_rejects_differently_cased_model_names(self):
         for raw in ("S3-Pro", "S3-PRO", "S2.1-Pro"):
             with self.subTest(raw=raw):

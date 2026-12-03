@@ -9,6 +9,10 @@ _INFERENCE_CONTRACT_PREFIX = "fish-tts-v1"
 _UNSET = object()
 
 
+class FishModelError(RuntimeError):
+    """FISH_MODEL names an invalid, retired, or discontinued model."""
+
+
 def _normalize(raw_value):
     if raw_value is None:
         return ""
@@ -28,17 +32,17 @@ def resolve_model(raw_value=_UNSET):
     # Retired names are matched case-insensitively only to pick the specific
     # message; every accepted value is still exact lowercase.
     if model.lower() == LEGACY_MODEL_ALIAS:
-        raise RuntimeError(
+        raise FishModelError(
             f"FISH_MODEL={LEGACY_MODEL_ALIAS} is no longer supported. "
             f"Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
         )
     if model.lower() == DISCONTINUED_FREE_MODEL:
-        raise RuntimeError(
+        raise FishModelError(
             f"FISH_MODEL={DISCONTINUED_FREE_MODEL} was discontinued by Fish Audio on 2026-11-30 "
             f"and is no longer supported. Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
         )
     if model not in SUPPORTED_MODELS:
-        raise RuntimeError(
+        raise FishModelError(
             f"Invalid FISH_MODEL={model!r}. Supported values: {_supported_models_message()}."
         )
     return model

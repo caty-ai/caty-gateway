@@ -154,6 +154,13 @@ class FillerPackRegistryTest(unittest.TestCase):
         self.assertEqual(served["status"], "ready")
         self.assertTrue(served["audio"])
 
+        registry.pin_lkg(pack_id)
+        lkg = registry.resolve_lkg(
+            expected_contract_version="fish-tts-v1-s3-pro", **binding
+        )
+        self.assertEqual((lkg["status"], lkg["reason"]), ("stale", "contract"))
+        self.assertEqual(registry.resolve_lkg(**binding)["status"], "ready")
+
         # A voice mismatch keeps its own, earlier reason.
         other_voice = registry.resolve(
             pack_id, active_provider="fish", active_reference_id="voice-b",

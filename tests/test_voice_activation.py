@@ -402,6 +402,61 @@ class VoiceActivationServiceTest(unittest.TestCase):
         self.assertEqual(self.catalog.calls, [])
         self.assertEqual(self.config.write_count, 0)
 
+    def assert_committed_without_state(self, result, action, config_version):
+        self.assertEqual(result, {
+            "ok": True, "action": action, "state": None,
+            "state_unavailable": True, "config_version": config_version,
+        })
+        self.assertNotIn("retryable", result)
+
+    def test_post_commit_state_failure_reports_committed_activate_and_rollback(self):
+        state_error = mock.patch.object(
+            self.service, "state", side_effect=RuntimeError("pack read failed")
+        )
+        with state_error:
+            activated = self.activate()
+        self.assert_committed_without_state(activated, "activated", 2)
+        self.assertEqual(self.config.write_count, 1)
+        self.assertEqual(self.config.get()["voice_id"], "new-voice")
+
+        with state_error:
+            rolled_back = self.service.activate({"action": "rollback"}, "2")
+        self.assert_committed_without_state(rolled_back, "rolled_back", 3)
+        self.assertEqual(self.config.write_count, 2)
+        self.assertEqual(self.config.get()["voice_id"], "old-voice")
+
+    def test_post_commit_state_failure_reports_committed_regenerate(self):
+        with mock.patch.object(
+            self.service, "state", side_effect=RuntimeError("pack read failed")
+        ):
+            regenerated = self.service.regenerate()
+            self.assert_committed_without_state(regenerated, "regenerated", 2)
+            self.assertEqual(self.config.write_count, 1)
+            self.assertEqual(self.config.get()["active_pack_id"], "pack-1")
+            self.assertIsNone(self.service._last_filler_error)
+
+            # Nothing to commit the second time: the current version is reported.
+            again = self.service.regenerate()
+            self.assert_committed_without_state(again, "regenerated", 2)
+            self.assertEqual(self.config.write_count, 1)
+
+    def test_unexpected_contract_errors_are_not_reported_as_invalid_model(self):
+        self.service.inference_contract_version = mock.Mock(
+            side_effect=ValueError("contract bug")
+        )
+        with self.assertRaises(ValueError):
+            self.service.state()
+        with self.assertRaises(ValueError):
+            self.service.filler_audio({
+                "voice_management_state": "managed", "active_pack_id": "pack-1",
+                "voice_provider": "fish", "voice_reference_id": "new-voice",
+            })
+        with self.assertRaises(voice_activation.ActivationError) as raised:
+            self.activate()
+        # Unchanged generic path, not the deliberate invalid-model rejection.
+        self.assertEqual(raised.exception.code, "voice_activation_unknown")
+        self.assertEqual(self.config.write_count, 0)
+
     def test_rejected_fish_model_stops_activation_before_catalog_or_config_write(self):
         self.service.inference_contract_version = (
             fish_tts_contract.inference_contract_version
@@ -1414,6 +1469,52 @@ class VoiceActivationHttpTest(unittest.TestCase):
                 self.assertEqual(healthy["inference_contract_version"], "fish-tts-v1-s3-pro")
                 self.assertIsNone(healthy["inference_contract_error"])
                 self.assertEqual(healthy["filler"]["effective_status"], "ready")
+
+    def test_rollback_to_older_model_lkg_pack_succeeds_and_reports_stale(self):
+        auth = {"Authorization": "Bearer member-secret"}
+        with tempfile.TemporaryDirectory(prefix="older-model-lkg-") as tmp, \
+                mock.patch.dict(os.environ, {"CATY_CONFIG_DIR": tmp, "FISH_MODEL": "s2.1-pro"}):
+            config = CountingConfig({"voice_id": "old-voice"})
+            registry = FakeRegistry(Path(tmp) / "test-member" / "filler-packs")
+            service = voice_activation.VoiceActivationService(
+                config, FakeCatalog(), registry, member_id="test-member",
+                synthesizer=lambda _text, _reference: b"ID3audio",
+                inference_contract_version=fish_tts_contract.inference_contract_version,
+                engine_truth=lambda: "fish",
+            )
+            cg._voice_activation_service = service
+            for version, ref, model in (("1", "voice-a", "s2.1-pro"), ("2", "voice-b", "")):
+                os.environ["FISH_MODEL"] = model
+                service.activate({
+                    "catalog_id": voice_catalog.make_catalog_id("all", ref, "v1"),
+                    "filler_policy": "require_matching",
+                }, version)
+            lkg_pack = config.get()["lkg_pack_id"]
+            self.assertEqual(
+                registry.packs[lkg_pack]["inference_contract_version"], "fish-tts-v1-s2.1-pro"
+            )
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro"}):
+                self.assertTrue(service.state()["last_known_good"]["pack_available"])
+            lkg = service.state()["last_known_good"]
+            self.assertEqual(
+                lkg, {"available": True, "voice_available": True, "pack_available": False}
+            )
+
+            with mock.patch.object(cg, "CONFIG", config):
+                status, body = self.request(
+                    "POST", "/tts/voice-activations", {"action": "rollback"},
+                    headers={**auth, "If-Match": "3"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(body["action"], "rolled_back")
+                self.assertEqual(body["state"]["active"]["reference_id"], "voice-a")
+                self.assertEqual(body["state"]["filler"]["effective_status"], "stale")
+                self.assertEqual(config.get()["active_pack_id"], lkg_pack)
+
+                status, _headers, raw = self.request_raw("GET", "/filler", headers=auth)
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(raw)["filler_effective_status"], "stale")
 
     def test_filler_kind_http_empty_stale_unavailable_and_auth_shapes(self):
         auth = {"Authorization": "Bearer member-secret"}

@@ -938,7 +938,9 @@ class FillerPackRegistry:
                 )
             return packs
 
-    def resolve_lkg(self, *, active_provider, active_reference_id):
+    def resolve_lkg(
+        self, *, active_provider, active_reference_id, expected_contract_version=None
+    ):
         pack_id = self.lkg_pack_id()
         if pack_id is None:
             return None
@@ -946,6 +948,7 @@ class FillerPackRegistry:
             pack_id,
             active_provider=active_provider,
             active_reference_id=active_reference_id,
+            expected_contract_version=expected_contract_version,
         )
 
     def recover_staging(self):

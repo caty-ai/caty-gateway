@@ -118,7 +118,7 @@ Unknown names are unclassified and make `--check` fail until reviewed in the scr
 | FISH_API_KEY | '' | C | secret | member env (0600) | src/caty_gateway/tts_fish.py:68; src/caty_gateway/tts_fish.py:72; src/caty_gateway/voice_catalog.py:400; src/caty_gateway/voice_catalog.py:87 |
 | FISH_BASE_URL | 'https://api.fish.audio' | C | public | member env (0600) | src/caty_gateway/tts_fish.py:76 |
 | FISH_LATENCY | 'balanced' | C | public | member env (0600) | src/caty_gateway/tts_fish.py:84 |
-| FISH_MODEL | None (unset) | C | public | member env (0600) | src/caty_gateway/fish_tts_contract.py:24 |
+| FISH_MODEL | None (unset) | C | public | member env (0600) | src/caty_gateway/fish_tts_contract.py:28 |
 | FISH_RETRY_ATTEMPTS | 4 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:146 |
 | FISH_RETRY_BASE_S | 0.5 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:147; src/caty_gateway/tts_fish.py:210 |
 | FISH_RETRY_CAP_S | 8.0 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:148; src/caty_gateway/tts_fish.py:211 |
