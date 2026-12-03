@@ -1,10 +1,10 @@
 import os
 
 
-SUPPORTED_MODELS = ("s1", "s2-pro", "s2.1-pro", "s2.1-pro-free")
-DEFAULT_MODEL = "s2.1-pro"
-DEV_TEST_MODEL = "s2.1-pro-free"
+SUPPORTED_MODELS = ("s1", "s2-pro", "s2.1-pro", "s3-pro")
+DEFAULT_MODEL = "s3-pro"
 LEGACY_MODEL_ALIAS = "speech-01-turbo"
+DISCONTINUED_FREE_MODEL = "s2.1-pro-free"
 _INFERENCE_CONTRACT_PREFIX = "fish-tts-v1"
 _UNSET = object()
 
@@ -28,7 +28,12 @@ def resolve_model(raw_value=_UNSET):
     if model == LEGACY_MODEL_ALIAS:
         raise RuntimeError(
             f"FISH_MODEL={LEGACY_MODEL_ALIAS} is no longer supported. "
-            f"Use {DEFAULT_MODEL} for production or {DEV_TEST_MODEL} for development/testing."
+            f"Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
+        )
+    if model == DISCONTINUED_FREE_MODEL:
+        raise RuntimeError(
+            f"FISH_MODEL={DISCONTINUED_FREE_MODEL} was discontinued by Fish Audio on 2026-11-30 "
+            f"and is no longer supported. Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
         )
     if model not in SUPPORTED_MODELS:
         raise RuntimeError(

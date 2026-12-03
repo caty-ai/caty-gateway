@@ -216,21 +216,41 @@ class FishTTSTest(unittest.TestCase):
         FakeSequenceFishHTTPSConnection.close_error = None
         FakeProxyHTTPConnection.requests = []
 
-    def test_fish_model_contract_defaults_to_s2_1_pro_for_unset_and_blank_env(self):
+    def test_fish_model_contract_defaults_to_s3_pro_for_unset_empty_and_blank_env(self):
         with patched_environment(FISH_MODEL=None):
-            self.assertEqual(fish_tts_contract.resolve_model(), "s2.1-pro")
+            self.assertEqual(fish_tts_contract.resolve_model(), "s3-pro")
             self.assertEqual(
                 fish_tts_contract.inference_contract_version(),
-                "fish-tts-v1-s2.1-pro",
+                "fish-tts-v1-s3-pro",
             )
-            self.assertEqual(cg.fish_inference_contract_version(), "fish-tts-v1-s2.1-pro")
+            self.assertEqual(cg.fish_inference_contract_version(), "fish-tts-v1-s3-pro")
 
-        with patched_environment(FISH_MODEL="   "):
-            self.assertEqual(fish_tts_contract.resolve_model(), "s2.1-pro")
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                with patched_environment(FISH_MODEL=blank):
+                    self.assertEqual(fish_tts_contract.resolve_model(), "s3-pro")
+                    self.assertEqual(
+                        fish_tts_contract.inference_contract_version(),
+                        "fish-tts-v1-s3-pro",
+                    )
+
+    def test_fish_model_contract_accepts_s3_pro_explicitly(self):
+        with patched_environment(FISH_MODEL="s3-pro"):
+            self.assertEqual(fish_tts_contract.resolve_model(), "s3-pro")
             self.assertEqual(
                 fish_tts_contract.inference_contract_version(),
-                "fish-tts-v1-s2.1-pro",
+                "fish-tts-v1-s3-pro",
             )
+
+    def test_fish_model_contract_keeps_paid_rollback_models_selectable(self):
+        for model in ("s1", "s2-pro", "s2.1-pro"):
+            with self.subTest(model=model):
+                with patched_environment(FISH_MODEL=model):
+                    self.assertEqual(fish_tts_contract.resolve_model(), model)
+                    self.assertEqual(
+                        fish_tts_contract.inference_contract_version(),
+                        f"fish-tts-v1-{model}",
+                    )
 
     def test_fish_model_contract_accepts_all_documented_models(self):
         for model in fish_tts_contract.SUPPORTED_MODELS:
@@ -247,15 +267,29 @@ class FishTTSTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no longer supported") as cm:
                 fish_tts_contract.resolve_model()
 
-        self.assertIn("Use s2.1-pro for production", str(cm.exception))
-        self.assertIn("s2.1-pro-free", str(cm.exception))
+        self.assertIn("Use s3-pro", str(cm.exception))
+        self.assertNotIn("s2.1-pro-free", str(cm.exception))
+
+    def test_fish_model_contract_rejects_discontinued_free_model_with_clear_error(self):
+        for raw in ("s2.1-pro-free", "  s2.1-pro-free  "):
+            with self.subTest(raw=raw):
+                with patched_environment(FISH_MODEL=raw):
+                    with self.assertRaisesRegex(RuntimeError, "discontinued") as cm:
+                        fish_tts_contract.resolve_model()
+                    with self.assertRaisesRegex(RuntimeError, "discontinued"):
+                        fish_tts_contract.inference_contract_version()
+
+                message = str(cm.exception)
+                self.assertIn("2026-11-30", message)
+                self.assertIn("Use s3-pro", message)
+        self.assertNotIn("s2.1-pro-free", fish_tts_contract.SUPPORTED_MODELS)
 
     def test_fish_model_contract_rejects_invalid_values_with_supported_list(self):
         with patched_environment(FISH_MODEL="totally-wrong"):
             with self.assertRaisesRegex(RuntimeError, "Invalid FISH_MODEL='totally-wrong'") as cm:
                 fish_tts_contract.resolve_model()
 
-        self.assertIn("s1, s2-pro, s2.1-pro, s2.1-pro-free", str(cm.exception))
+        self.assertIn("s1, s2-pro, s2.1-pro, s3-pro", str(cm.exception))
 
     def test_fish_retries_429_with_exponential_backoff_then_succeeds(self):
         FakeSequenceFishHTTPSConnection.responses = [
@@ -547,7 +581,7 @@ class FishTTSTest(unittest.TestCase):
         self.assertEqual(req["path"], "/v1/tts")
         self.assertEqual(req["headers"]["Authorization"], "Bearer fish-key")
         self.assertEqual(req["headers"]["Content-Type"], "application/json")
-        self.assertEqual(req["headers"]["model"], "s2.1-pro")
+        self.assertEqual(req["headers"]["model"], "s3-pro")
         body = json.loads(req["body"])
         self.assertEqual(body["text"], "hello [chuckling]")
         self.assertEqual(body["reference_id"], "voice-1")
@@ -582,7 +616,7 @@ class FishTTSTest(unittest.TestCase):
         expected_body = json.dumps({
             "input": "default path",
             "voice": "voice-1",
-            "model": "s2.1-pro",
+            "model": "s3-pro",
             "response_format": "mp3",
         })
         with patched_environment(CATY_TTS_ENGINE=None), \
@@ -604,6 +638,43 @@ class FishTTSTest(unittest.TestCase):
                 cg.tts_stream_to_job("legacy alias", FakeJob())
 
         self.assertEqual(FakeProxyHTTPConnection.requests, [])
+
+    def test_engine_fish_rejects_discontinued_free_model_before_network_request(self):
+        with patched_environment(
+            CATY_TTS_ENGINE="fish",
+            FISH_API_KEY="fish-key",
+            FISH_MODEL="s2.1-pro-free",
+        ), \
+                patched_voice("voice-1"), \
+                mock.patch("caty_gateway.tts_fish.http.client.HTTPSConnection", FakeFishHTTPSConnection):
+            with self.assertRaisesRegex(RuntimeError, "discontinued"):
+                cg.tts_stream_to_job("free model", FakeJob())
+
+        self.assertEqual(FakeFishHTTPSConnection.requests, [])
+
+    def test_proxy_path_rejects_discontinued_free_model(self):
+        with patched_environment(CATY_TTS_ENGINE=None, FISH_MODEL="s2.1-pro-free"), \
+                patched_voice("voice-1"), \
+                mock.patch("http.client.HTTPConnection", FakeProxyHTTPConnection):
+            with self.assertRaisesRegex(RuntimeError, "discontinued"):
+                cg.tts_stream_to_job("free model", FakeJob())
+
+        self.assertEqual(FakeProxyHTTPConnection.requests, [])
+
+    def test_engine_fish_rollback_model_is_sent_in_model_header(self):
+        with patched_environment(
+            CATY_TTS_ENGINE="fish",
+            FISH_API_KEY="fish-key",
+            FISH_BASE_URL=None,
+            FISH_MODEL="s2.1-pro",
+            FISH_LATENCY=None,
+        ), \
+                patched_voice("voice-1"), \
+                mock.patch("caty_gateway.tts_fish.http.client.HTTPSConnection", FakeFishHTTPSConnection):
+            cg.tts_stream_to_job("rollback", FakeJob())
+
+        self.assertEqual(len(FakeFishHTTPSConnection.requests), 1)
+        self.assertEqual(FakeFishHTTPSConnection.requests[0]["headers"]["model"], "s2.1-pro")
 
     def test_engine_fish_rejects_legacy_alias_before_network_request(self):
         with patched_environment(
