@@ -286,6 +286,7 @@ class VoiceActivationService:
 
     def _matching_pack(self, target, effective_snapshot=None):
         effective_snapshot = effective_snapshot or self._effective_texts()
+        contract_version = self.inference_contract_version()
         for item in self.registry.list_packs():
             if item.get("status") != "ready":
                 continue
@@ -308,6 +309,7 @@ class VoiceActivationService:
                     item["pack_id"],
                     active_provider=target["provider"],
                     active_reference_id=target["reference_id"],
+                    expected_contract_version=contract_version,
                 )
                 if resolved.get("status") == "ready":
                     return item["pack_id"]
@@ -398,6 +400,7 @@ class VoiceActivationService:
             current = None
             try:
                 self._require_supported_engine()
+                self._require_valid_inference_contract()
                 current = self.config.get()
                 # Early check avoids paid staging for an already stale request;
                 # commit_voice_pointers repeats it while holding the config lock.
@@ -463,6 +466,7 @@ class VoiceActivationService:
             current = None
             try:
                 self._require_supported_engine()
+                self._require_valid_inference_contract()
                 current = self.config.get()
                 target = self._voice_from_config(current)
                 if not target["reference_id"]:
@@ -537,6 +541,17 @@ class VoiceActivationService:
     def _require_supported_engine(self):
         if self.engine_truth() != "fish":
             raise ActivationError("voice_activation_unsupported", 409)
+
+    def _require_valid_inference_contract(self):
+        # A rejected FISH_MODEL is a configuration error, not a transient one:
+        # stop before any catalog request, Fish synthesis, or config commit.
+        try:
+            self.inference_contract_version()
+        except Exception:
+            raise ActivationError(
+                "voice_activation_unsupported", 409,
+                details={"state_unchanged": True},
+            ) from None
 
     def _unexpected_operation_error(self, predecessor):
         details = {
@@ -662,6 +677,7 @@ class VoiceActivationService:
             generating = self._generating
         filler_status = config.get("filler_effective_status", "legacy-unknown")
         pack_id = config.get("active_pack_id", "")
+        contract_version = self.inference_contract_version()
         active_text_version = None
         text_stale = False
         if pack_id:
@@ -669,6 +685,7 @@ class VoiceActivationService:
                 pack_id,
                 active_provider=active["provider"],
                 active_reference_id=active["reference_id"],
+                expected_contract_version=contract_version,
             )
             resolved_status = resolved.get("status", "unavailable")
             text_matches, active_text_version = self._pack_text_matches(
@@ -722,7 +739,7 @@ class VoiceActivationService:
                 "supported_scopes": list(SUPPORTED_SCOPES),
             },
             "engine": engine,
-            "inference_contract_version": self.inference_contract_version(),
+            "inference_contract_version": contract_version,
         }
 
     def filler_audio(self, config=None, *, kind=None):
@@ -732,10 +749,17 @@ class VoiceActivationService:
         pack_id = config.get("active_pack_id", "")
         if not pack_id:
             return {"status": config.get("filler_effective_status", "unavailable"), "audio": None}
+        try:
+            contract_version = self.inference_contract_version()
+        except Exception:
+            # An unresolvable model contract (for example a retired FISH_MODEL)
+            # must fail closed: no pack can be proven to match it.
+            return {"status": "unavailable", "audio": None}
         return self.registry.read_audio(
             pack_id,
             active_provider=config.get("voice_provider", ""),
             active_reference_id=config.get("voice_reference_id", ""),
+            expected_contract_version=contract_version,
             # kwargs splat keeps no-kind calls byte-identical for fakes that do not accept kind.
             **({"kind": kind} if kind is not None else {}),
         )

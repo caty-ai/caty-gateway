@@ -25,12 +25,14 @@ def resolve_model(raw_value=_UNSET):
     model = _normalize(raw_value)
     if not model:
         return DEFAULT_MODEL
-    if model == LEGACY_MODEL_ALIAS:
+    # Retired names are matched case-insensitively only to pick the specific
+    # message; every accepted value is still exact lowercase.
+    if model.lower() == LEGACY_MODEL_ALIAS:
         raise RuntimeError(
             f"FISH_MODEL={LEGACY_MODEL_ALIAS} is no longer supported. "
             f"Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
         )
-    if model == DISCONTINUED_FREE_MODEL:
+    if model.lower() == DISCONTINUED_FREE_MODEL:
         raise RuntimeError(
             f"FISH_MODEL={DISCONTINUED_FREE_MODEL} was discontinued by Fish Audio on 2026-11-30 "
             f"and is no longer supported. Use {DEFAULT_MODEL} (or unset FISH_MODEL to use the default)."
