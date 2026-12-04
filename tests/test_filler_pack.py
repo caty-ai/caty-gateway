@@ -78,6 +78,7 @@ class FillerPackRegistryTest(unittest.TestCase):
         license_metadata = kwargs.pop(
             "license_metadata", {"audio_redistribution": False}
         )
+        contract = kwargs.pop("inference_contract_version", "fish-tts-v1-s1")
         manifest = registry.stage_pack(
             pack_id=pack_id,
             generated_for_provider="fish",
@@ -87,7 +88,7 @@ class FillerPackRegistryTest(unittest.TestCase):
             filler_text_version=version,
             texts=stage_texts,
             synthesizer=synth,
-            inference_contract_version="fish-tts-v1-s1",
+            inference_contract_version=contract,
             provenance=provenance,
             license_metadata=license_metadata,
             generated_at="2026-08-08T12:00:00Z",
@@ -116,6 +117,90 @@ class FillerPackRegistryTest(unittest.TestCase):
             result = registry.read_audio(manifest["pack_id"], **binding)
             self.assertIn(result["audio"], pooled)
             self.assertNotIn(result["audio"], expected["announce"])
+
+    def test_pack_from_another_inference_contract_is_stale_and_never_read(self):
+        registry = self.registry()
+        manifest, _ = self.stage(
+            registry, inference_contract_version="fish-tts-v1-s2.1-pro"
+        )
+        pack_id = manifest["pack_id"]
+        binding = {"active_provider": "fish", "active_reference_id": "voice-a"}
+
+        stale = registry.resolve(
+            pack_id, expected_contract_version="fish-tts-v1-s3-pro", **binding
+        )
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["reason"], "contract")
+        self.assertEqual(stale["files"], {})
+        for kind in (None, "thinking", "announce"):
+            with self.subTest(kind=kind):
+                kind_args = {"kind": kind} if kind is not None else {}
+                self.assertEqual(
+                    registry.read_audio(
+                        pack_id, expected_contract_version="fish-tts-v1-s3-pro",
+                        **binding, **kind_args,
+                    ),
+                    {"status": "stale", "audio": None},
+                )
+
+        same = registry.resolve(
+            pack_id, expected_contract_version="fish-tts-v1-s2.1-pro", **binding
+        )
+        self.assertEqual(same["status"], "ready")
+        self.assertTrue(all(same["files"][kind] for kind in KINDS))
+        served = registry.read_audio(
+            pack_id, expected_contract_version="fish-tts-v1-s2.1-pro", **binding
+        )
+        self.assertEqual(served["status"], "ready")
+        self.assertTrue(served["audio"])
+
+        registry.pin_lkg(pack_id)
+        lkg = registry.resolve_lkg(
+            expected_contract_version="fish-tts-v1-s3-pro", **binding
+        )
+        self.assertEqual((lkg["status"], lkg["reason"]), ("stale", "contract"))
+        self.assertEqual(registry.resolve_lkg(**binding)["status"], "ready")
+
+        # A voice mismatch keeps its own, earlier reason.
+        other_voice = registry.resolve(
+            pack_id, active_provider="fish", active_reference_id="voice-b",
+            expected_contract_version="fish-tts-v1-s3-pro",
+        )
+        self.assertEqual(other_voice["reason"], "voice")
+
+    def test_legacy_unknown_contract_is_grandfathered_but_declared_contract_is_enforced(self):
+        legacy = Path(self.tmp.name) / "legacy-contract"
+        legacy.mkdir()
+        (legacy / "filler.mp3").write_bytes(valid_mp3(b"legacy-contract"))
+        registry = self.registry()
+        unknown = registry.import_legacy(
+            legacy, pack_id="legacy-unknown-contract",
+            generated_for_provider="fish", generated_for_reference_id="voice-old",
+        )
+        declared = registry.import_legacy(
+            legacy, pack_id="legacy-declared-contract",
+            generated_for_provider="fish", generated_for_reference_id="voice-old",
+            inference_contract_version="fish-tts-v1-s2.1-pro",
+        )
+        binding = {
+            "active_provider": "fish", "active_reference_id": "voice-old",
+            "expected_contract_version": "fish-tts-v1-s3-pro",
+        }
+
+        self.assertEqual(unknown["inference_contract_version"], "legacy-unknown")
+        self.assertEqual(
+            registry.resolve(unknown["pack_id"], **binding)["status"], "legacy-unknown"
+        )
+        served = registry.read_audio(unknown["pack_id"], **binding)
+        self.assertEqual(served["status"], "legacy-unknown")
+        self.assertTrue(served["audio"])
+
+        stale = registry.resolve(declared["pack_id"], **binding)
+        self.assertEqual((stale["status"], stale["reason"]), ("stale", "contract"))
+        self.assertEqual(
+            registry.read_audio(declared["pack_id"], **binding),
+            {"status": "stale", "audio": None},
+        )
 
     def test_kind_empty_legacy_unknown_retains_status(self):
         legacy = Path(self.tmp.name) / "legacy-kind"

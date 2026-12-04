@@ -100,8 +100,8 @@ Unknown names are unclassified and make `--check` fail until reviewed in the scr
 | CATY_VOICE_CATALOG_FETCH_LIMIT | 300 | C | public | member env (0600) | src/caty_gateway/voice_catalog.py:437 |
 | CATY_VOICE_CATALOG_TIMEOUT_SECONDS | 15.0 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:354 |
 | CATY_VOICE_CATALOG_TTL_SECONDS | 300 | C | public | member env (0600) | src/caty_gateway/voice_catalog.py:434 |
-| CATY_VOICE_FILLER_MAX_TEXTS_PER_KIND | None (unset); expression: DEFAULT_MAX_TEXTS_PER_KIND | C | public | member env (0600) | src/caty_gateway/filler_pack.py:336; src/caty_gateway/filler_texts.py:44 |
-| CATY_VOICE_FILLER_RECOVERY_QUARANTINE_RETENTION_SECONDS | expression: DEFAULT_RECOVERY_QUARANTINE_RETENTION_SECONDS | C | public | member env (0600) | src/caty_gateway/filler_pack.py:351 |
+| CATY_VOICE_FILLER_MAX_TEXTS_PER_KIND | None (unset); expression: DEFAULT_MAX_TEXTS_PER_KIND | C | public | member env (0600) | src/caty_gateway/filler_pack.py:351; src/caty_gateway/filler_texts.py:44 |
+| CATY_VOICE_FILLER_RECOVERY_QUARANTINE_RETENTION_SECONDS | expression: DEFAULT_RECOVERY_QUARANTINE_RETENTION_SECONDS | C | public | member env (0600) | src/caty_gateway/filler_pack.py:366 |
 | CATY_VOICE_HINT | None (unset); expression: DEFAULT_VOICE_HINT; expression: THIN_MEMBER_VOICE_HINT | A | public | member env (0600) | src/caty_gateway/caty_gateway.py:1281; src/caty_gateway/caty_gateway.py:1302; src/caty_gateway/caty_gateway.py:1306; src/caty_gateway/caty_gateway.py:1368 |
 | CATY_VOICE_PREVIEW_CACHE_BYTES | expression: 32 * 1024 * 1024 | C | public | member env (0600) | src/caty_gateway/voice_preview.py:189 |
 | CATY_VOICE_PREVIEW_CACHE_ENTRIES | 128 | C | public | member env (0600) | src/caty_gateway/voice_preview.py:186 |
@@ -118,7 +118,7 @@ Unknown names are unclassified and make `--check` fail until reviewed in the scr
 | FISH_API_KEY | '' | C | secret | member env (0600) | src/caty_gateway/tts_fish.py:68; src/caty_gateway/tts_fish.py:72; src/caty_gateway/voice_catalog.py:400; src/caty_gateway/voice_catalog.py:87 |
 | FISH_BASE_URL | 'https://api.fish.audio' | C | public | member env (0600) | src/caty_gateway/tts_fish.py:76 |
 | FISH_LATENCY | 'balanced' | C | public | member env (0600) | src/caty_gateway/tts_fish.py:84 |
-| FISH_MODEL | None (unset) | C | public | member env (0600) | src/caty_gateway/fish_tts_contract.py:24 |
+| FISH_MODEL | None (unset) | C | public | member env (0600) | src/caty_gateway/fish_tts_contract.py:28 |
 | FISH_RETRY_ATTEMPTS | 4 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:146 |
 | FISH_RETRY_BASE_S | 0.5 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:147; src/caty_gateway/tts_fish.py:210 |
 | FISH_RETRY_CAP_S | 8.0 | C | public | member env (0600) | src/caty_gateway/tts_fish.py:148; src/caty_gateway/tts_fish.py:211 |

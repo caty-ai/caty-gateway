@@ -104,6 +104,21 @@ def _valid_pack_id(pack_id):
     return isinstance(pack_id, str) and pack_id not in (".", "..") and bool(_PACK_ID_RE.fullmatch(pack_id))
 
 
+def _contract_mismatch(manifest, expected_contract_version):
+    """Return whether a published pack was synthesized under another TTS contract.
+
+    Packs imported by ``import_legacy`` without a declared contract keep the
+    ``legacy-unknown`` sentinel; like the flat legacy pool they replace, they
+    carry no model claim to compare, so they stay served for the same voice.
+    """
+    if expected_contract_version is None:
+        return False
+    contract = manifest["inference_contract_version"]
+    if manifest["status"] == "legacy-unknown" and contract == "legacy-unknown":
+        return False
+    return contract != expected_contract_version
+
+
 def _legacy_sidecar_texts(texts, kinds):
     """Return legacy sidecar texts unchanged after compatibility shape checks."""
     if not isinstance(texts, dict) or set(texts) != set(kinds):
@@ -770,6 +785,7 @@ class FillerPackRegistry:
         active_provider,
         active_reference_id,
         expected_text_version=None,
+        expected_contract_version=None,
     ):
         """Resolve only an intact pack generated for the exact active voice."""
         with self._locked(shared=True):
@@ -798,6 +814,12 @@ class FillerPackRegistry:
                 stale["reason"] = "text"
                 stale["files"] = {}
                 return stale
+            if _contract_mismatch(manifest, expected_contract_version):
+                stale = dict(manifest)
+                stale["status"] = "stale"
+                stale["reason"] = "contract"
+                stale["files"] = {}
+                return stale
             resolved = dict(manifest)
             resolved["files"] = {
                 kind: tuple(str(path / relative) for relative in manifest["files"][kind])
@@ -805,8 +827,16 @@ class FillerPackRegistry:
             }
             return resolved
 
-    def read_audio(self, pack_id, *, active_provider, active_reference_id, kind=None):
-        """Validate voice binding and hashes, then read one clip under the lock."""
+    def read_audio(
+        self,
+        pack_id,
+        *,
+        active_provider,
+        active_reference_id,
+        kind=None,
+        expected_contract_version=None,
+    ):
+        """Validate voice/contract binding and hashes, then read one clip under the lock."""
         if kind is not None and kind not in KINDS:
             return {"status": "unavailable", "audio": None}
         with self._locked(shared=True):
@@ -821,6 +851,8 @@ class FillerPackRegistry:
                 manifest["generated_for_provider"] != active_provider
                 or manifest["generated_for_reference_id"] != active_reference_id
             ):
+                return {"status": "stale", "audio": None}
+            if _contract_mismatch(manifest, expected_contract_version):
                 return {"status": "stale", "audio": None}
             if kind is not None:
                 relatives = list(manifest["files"].get(kind, ()))
@@ -906,7 +938,9 @@ class FillerPackRegistry:
                 )
             return packs
 
-    def resolve_lkg(self, *, active_provider, active_reference_id):
+    def resolve_lkg(
+        self, *, active_provider, active_reference_id, expected_contract_version=None
+    ):
         pack_id = self.lkg_pack_id()
         if pack_id is None:
             return None
@@ -914,6 +948,7 @@ class FillerPackRegistry:
             pack_id,
             active_provider=active_provider,
             active_reference_id=active_reference_id,
+            expected_contract_version=expected_contract_version,
         )
 
     def recover_staging(self):

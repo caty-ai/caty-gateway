@@ -16,6 +16,7 @@ import threading
 from caty_gateway import caty_config
 from caty_gateway import filler_pack
 from caty_gateway import filler_texts
+from caty_gateway import fish_tts_contract
 from caty_gateway import voice_catalog
 from caty_gateway import voice_presets
 
@@ -286,6 +287,7 @@ class VoiceActivationService:
 
     def _matching_pack(self, target, effective_snapshot=None):
         effective_snapshot = effective_snapshot or self._effective_texts()
+        contract_version = self.inference_contract_version()
         for item in self.registry.list_packs():
             if item.get("status") != "ready":
                 continue
@@ -308,6 +310,7 @@ class VoiceActivationService:
                     item["pack_id"],
                     active_provider=target["provider"],
                     active_reference_id=target["reference_id"],
+                    expected_contract_version=contract_version,
                 )
                 if resolved.get("status") == "ready":
                     return item["pack_id"]
@@ -398,6 +401,7 @@ class VoiceActivationService:
             current = None
             try:
                 self._require_supported_engine()
+                self._require_valid_inference_contract()
                 current = self.config.get()
                 # Early check avoids paid staging for an already stale request;
                 # commit_voice_pointers repeats it while holding the config lock.
@@ -449,7 +453,7 @@ class VoiceActivationService:
                     raise ActivationError(str(error), 400) from None
                 self._fault("activation_after_config_replace_before_gc")
                 self._post_commit_retention(updated)
-                return {"ok": True, "action": "activated", "state": self.state()}
+                return self._committed_result("activated", updated)
             except ActivationError:
                 raise
             except Exception:
@@ -463,6 +467,7 @@ class VoiceActivationService:
             current = None
             try:
                 self._require_supported_engine()
+                self._require_valid_inference_contract()
                 current = self.config.get()
                 target = self._voice_from_config(current)
                 if not target["reference_id"]:
@@ -492,6 +497,7 @@ class VoiceActivationService:
                     "target_reference_id": target["reference_id"],
                     "pack_id": pack_id, "started_at": self.clock(),
                 })
+                updated = current
                 if current.get("active_pack_id") != pack_id:
                     fields = self._active_fields(target, pack_id, "ready", current)
                     try:
@@ -507,7 +513,7 @@ class VoiceActivationService:
                         raise ActivationError(str(error), 400) from None
                     self._post_commit_retention(updated)
                 self._last_filler_error = None
-                return {"ok": True, "action": "regenerated", "state": self.state()}
+                return self._committed_result("regenerated", updated)
             except ActivationError as error:
                 self._last_filler_error = error.code
                 raise
@@ -537,6 +543,17 @@ class VoiceActivationService:
     def _require_supported_engine(self):
         if self.engine_truth() != "fish":
             raise ActivationError("voice_activation_unsupported", 409)
+
+    def _require_valid_inference_contract(self):
+        # A rejected FISH_MODEL is a configuration error, not a transient one:
+        # stop before any catalog request, Fish synthesis, or config commit.
+        try:
+            self.inference_contract_version()
+        except fish_tts_contract.FishModelError:
+            raise ActivationError(
+                "voice_activation_unsupported", 409,
+                details={"state_unchanged": True},
+            ) from None
 
     def _unexpected_operation_error(self, predecessor):
         details = {
@@ -618,13 +635,28 @@ class VoiceActivationService:
                         details={"config_version": error.current_version},
                     ) from None
                 self._post_commit_retention(updated)
-                return {"ok": True, "action": "rolled_back", "state": self.state()}
+                return self._committed_result("rolled_back", updated)
             except ActivationError:
                 raise
             except Exception:
                 raise self._unexpected_operation_error(current) from None
             finally:
                 self._clear_journal()
+
+    def _committed_result(self, action, committed):
+        # The operation already succeeded; a failing state read must not turn
+        # it into a retryable error the caller would repeat.
+        try:
+            return {"ok": True, "action": action, "state": self.state()}
+        except Exception:
+            LOGGER.exception("voice state read failed after %s", action)
+            return {
+                "ok": True,
+                "action": action,
+                "state": None,
+                "state_unavailable": True,
+                "config_version": committed["config_version"],
+            }
 
     def _post_commit_retention(self, config):
         active = config.get("active_pack_id", "")
@@ -662,15 +694,29 @@ class VoiceActivationService:
             generating = self._generating
         filler_status = config.get("filler_effective_status", "legacy-unknown")
         pack_id = config.get("active_pack_id", "")
+        # State is read after pointer commits (activate/rollback/regenerate) and
+        # by read-only routes, so a rejected FISH_MODEL is reported, not raised.
+        try:
+            contract_version = self.inference_contract_version()
+            contract_error = None
+        except fish_tts_contract.FishModelError:
+            contract_version = None
+            contract_error = "fish_model_invalid"
         active_text_version = None
         text_stale = False
         if pack_id:
-            resolved = self.registry.resolve(
-                pack_id,
-                active_provider=active["provider"],
-                active_reference_id=active["reference_id"],
-            )
-            resolved_status = resolved.get("status", "unavailable")
+            if contract_error:
+                # No managed pack can be proven to match an unresolvable
+                # contract, and filler_audio() serves none.
+                resolved_status = "unavailable"
+            else:
+                resolved = self.registry.resolve(
+                    pack_id,
+                    active_provider=active["provider"],
+                    active_reference_id=active["reference_id"],
+                    expected_contract_version=contract_version,
+                )
+                resolved_status = resolved.get("status", "unavailable")
             text_matches, active_text_version = self._pack_text_matches(
                 pack_id, effective_snapshot
             )
@@ -684,12 +730,19 @@ class VoiceActivationService:
         lkg_voice = self._voice_from_config(config, "lkg_")
         lkg_pack = config.get("lkg_pack_id", "")
         lkg_available = bool(lkg_voice["reference_id"])
+        lkg_pack_current = lkg_available
         if lkg_available and lkg_pack:
-            lkg_available = self.registry.resolve(
+            lkg_resolved = self.registry.resolve(
                 lkg_pack,
                 active_provider=lkg_voice["provider"],
                 active_reference_id=lkg_voice["reference_id"],
-            ).get("status") in ("ready", "legacy-unknown")
+                expected_contract_version=contract_version,
+            )
+            lkg_published = lkg_resolved.get("status") in ("ready", "legacy-unknown")
+            # Rollback stays allowed for an older-model pack (recovery path), but
+            # its fillers would be stale, so the pack itself is not reported usable.
+            lkg_available = lkg_published or lkg_resolved.get("reason") == "contract"
+            lkg_pack_current = lkg_published and not contract_error
         return {
             "active": active,
             "availability": active["availability"],
@@ -713,7 +766,7 @@ class VoiceActivationService:
             "last_known_good": {
                 "available": lkg_available,
                 "voice_available": bool(lkg_voice["reference_id"]),
-                "pack_available": bool(lkg_pack and lkg_available),
+                "pack_available": bool(lkg_pack and lkg_pack_current),
             },
             "picker": {
                 "capable": engine == "fish",
@@ -722,7 +775,8 @@ class VoiceActivationService:
                 "supported_scopes": list(SUPPORTED_SCOPES),
             },
             "engine": engine,
-            "inference_contract_version": self.inference_contract_version(),
+            "inference_contract_version": contract_version,
+            "inference_contract_error": contract_error,
         }
 
     def filler_audio(self, config=None, *, kind=None):
@@ -732,10 +786,17 @@ class VoiceActivationService:
         pack_id = config.get("active_pack_id", "")
         if not pack_id:
             return {"status": config.get("filler_effective_status", "unavailable"), "audio": None}
+        try:
+            contract_version = self.inference_contract_version()
+        except fish_tts_contract.FishModelError:
+            # An unresolvable model contract (for example a retired FISH_MODEL)
+            # must fail closed: no pack can be proven to match it.
+            return {"status": "unavailable", "audio": None}
         return self.registry.read_audio(
             pack_id,
             active_provider=config.get("voice_provider", ""),
             active_reference_id=config.get("voice_reference_id", ""),
+            expected_contract_version=contract_version,
             # kwargs splat keeps no-kind calls byte-identical for fakes that do not accept kind.
             **({"kind": kind} if kind is not None else {}),
         )

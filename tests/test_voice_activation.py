@@ -15,6 +15,7 @@ from caty_gateway import caty_config
 from caty_gateway import caty_gateway as cg
 from caty_gateway import filler_pack
 from caty_gateway import filler_texts
+from caty_gateway import fish_tts_contract
 from caty_gateway import setup_orchestrator
 from caty_gateway import voice_activation
 from caty_gateway import voice_catalog
@@ -101,6 +102,7 @@ class FakeRegistry:
             "reference_id": kwargs["generated_for_reference_id"],
             "preset_id": kwargs.get("preset_id"),
             "filler_text_version": kwargs["filler_text_version"],
+            "inference_contract_version": kwargs["inference_contract_version"],
             "texts": kwargs["texts"],
             "audio": b"ID3matching",
         }
@@ -108,7 +110,7 @@ class FakeRegistry:
 
     def resolve(
         self, pack_id, *, active_provider, active_reference_id,
-        expected_text_version=None,
+        expected_text_version=None, expected_contract_version=None,
     ):
         pack = self.packs.get(pack_id)
         if not pack:
@@ -120,6 +122,12 @@ class FakeRegistry:
             and pack.get("filler_text_version") != expected_text_version
         ):
             return {"pack_id": pack_id, "status": "stale", "reason": "text", "files": {}}
+        if (
+            expected_contract_version is not None
+            and pack.get("inference_contract_version", expected_contract_version)
+            != expected_contract_version
+        ):
+            return {"pack_id": pack_id, "status": "stale", "reason": "contract", "files": {}}
         return {"pack_id": pack_id, "status": pack["status"], "files": {}}
 
     def inspect(self, pack_id):
@@ -143,11 +151,15 @@ class FakeRegistry:
             "texts": pack.get("texts", filler_texts.load_default()),
         }
 
-    def read_audio(self, pack_id, *, active_provider, active_reference_id):
+    def read_audio(
+        self, pack_id, *, active_provider, active_reference_id,
+        expected_contract_version=None,
+    ):
         resolved = self.resolve(
             pack_id,
             active_provider=active_provider,
             active_reference_id=active_reference_id,
+            expected_contract_version=expected_contract_version,
         )
         if resolved["status"] not in ("ready", "legacy-unknown"):
             return {"status": resolved["status"], "audio": None}
@@ -229,7 +241,7 @@ class VoiceActivationServiceTest(unittest.TestCase):
                              {"status": "ready", "audio": b"wait-file"})
             read.assert_called_once_with(
                 "pack-kind", active_provider="fish", active_reference_id="voice-kind",
-                kind="wait",
+                kind="wait", expected_contract_version="fish-tts-v1-test",
             )
             read.reset_mock()
             for kind in (None, "wait", "announce"):
@@ -389,6 +401,102 @@ class VoiceActivationServiceTest(unittest.TestCase):
         self.assertEqual(raised.exception.status, 409)
         self.assertEqual(self.catalog.calls, [])
         self.assertEqual(self.config.write_count, 0)
+
+    def assert_committed_without_state(self, result, action, config_version):
+        self.assertEqual(result, {
+            "ok": True, "action": action, "state": None,
+            "state_unavailable": True, "config_version": config_version,
+        })
+        self.assertNotIn("retryable", result)
+
+    def test_post_commit_state_failure_reports_committed_activate_and_rollback(self):
+        state_error = mock.patch.object(
+            self.service, "state", side_effect=RuntimeError("pack read failed")
+        )
+        with state_error:
+            activated = self.activate()
+        self.assert_committed_without_state(activated, "activated", 2)
+        self.assertEqual(self.config.write_count, 1)
+        self.assertEqual(self.config.get()["voice_id"], "new-voice")
+
+        with state_error:
+            rolled_back = self.service.activate({"action": "rollback"}, "2")
+        self.assert_committed_without_state(rolled_back, "rolled_back", 3)
+        self.assertEqual(self.config.write_count, 2)
+        self.assertEqual(self.config.get()["voice_id"], "old-voice")
+
+    def test_post_commit_state_failure_reports_committed_regenerate(self):
+        with mock.patch.object(
+            self.service, "state", side_effect=RuntimeError("pack read failed")
+        ):
+            regenerated = self.service.regenerate()
+            self.assert_committed_without_state(regenerated, "regenerated", 2)
+            self.assertEqual(self.config.write_count, 1)
+            self.assertEqual(self.config.get()["active_pack_id"], "pack-1")
+            self.assertIsNone(self.service._last_filler_error)
+
+            # Nothing to commit the second time: the current version is reported.
+            again = self.service.regenerate()
+            self.assert_committed_without_state(again, "regenerated", 2)
+            self.assertEqual(self.config.write_count, 1)
+
+    def test_unexpected_contract_errors_are_not_reported_as_invalid_model(self):
+        self.service.inference_contract_version = mock.Mock(
+            side_effect=ValueError("contract bug")
+        )
+        with self.assertRaises(ValueError):
+            self.service.state()
+        with self.assertRaises(ValueError):
+            self.service.filler_audio({
+                "voice_management_state": "managed", "active_pack_id": "pack-1",
+                "voice_provider": "fish", "voice_reference_id": "new-voice",
+            })
+        with self.assertRaises(voice_activation.ActivationError) as raised:
+            self.activate()
+        # Unchanged generic path, not the deliberate invalid-model rejection.
+        self.assertEqual(raised.exception.code, "voice_activation_unknown")
+        self.assertEqual(self.config.write_count, 0)
+
+    def test_rejected_fish_model_stops_activation_before_catalog_or_config_write(self):
+        self.service.inference_contract_version = (
+            fish_tts_contract.inference_contract_version
+        )
+        with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro-free"}):
+            for policy in ("voice_only", "require_matching"):
+                with self.subTest(policy=policy):
+                    with self.assertRaises(voice_activation.ActivationError) as raised:
+                        self.activate(filler_policy=policy)
+                    error = raised.exception
+                    self.assertEqual(error.code, "voice_activation_unsupported")
+                    self.assertEqual(error.status, 409)
+                    self.assertFalse(error.retryable)
+                    self.assertTrue(error.details["state_unchanged"])
+                    self.assertEqual(self.catalog.calls, [])
+                    self.assertEqual(self.config.write_count, 0)
+                    self.assertEqual(self.registry.stage_calls, 0)
+                    self.assertEqual(self.config.get()["voice_id"], "old-voice")
+
+    def test_rejected_fish_model_stops_regenerate_before_synthesis_or_config_write(self):
+        self.service.inference_contract_version = (
+            fish_tts_contract.inference_contract_version
+        )
+        with mock.patch.dict(os.environ, {"FISH_MODEL": ""}):
+            self.activate()
+        before = self.config.get()
+        writes, stages = self.config.write_count, self.registry.stage_calls
+        self.registry.packs.clear()  # would force paid staging if reached
+        with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro-free"}):
+            with self.assertRaises(voice_activation.ActivationError) as raised:
+                self.service.regenerate(force=True)
+        error = raised.exception
+        self.assertEqual(
+            (error.code, error.status, error.retryable),
+            ("voice_activation_unsupported", 409, False),
+        )
+        self.assertTrue(error.details["state_unchanged"])
+        self.assertEqual(self.registry.stage_calls, stages)
+        self.assertEqual(self.config.write_count, writes)
+        self.assertEqual(self.config.get(), before)
 
     def test_validation_unknown_and_permanent_unavailable_never_change_state(self):
         errors = (
@@ -1212,6 +1320,201 @@ class VoiceActivationHttpTest(unittest.TestCase):
                         self.assertEqual(status, 200)
                         self.assertEqual(headers["Content-Type"], "audio/mpeg")
                         self.assertEqual(body, expected)
+
+    def test_fish_model_change_stales_managed_fillers_until_regenerated(self):
+        def synthesize(text, _reference):
+            return b"\xff\xfb\x90\x64" + text.encode() + b"x" * filler_pack.MIN_AUDIO_BYTES
+
+        synth = mock.Mock(side_effect=synthesize)
+        auth = {"Authorization": "Bearer member-secret"}
+        with tempfile.TemporaryDirectory(prefix="fish-contract-fillers-") as tmp, \
+                mock.patch.dict(os.environ, {"CATY_CONFIG_DIR": tmp}):
+            config = CountingConfig({"voice_id": "old-voice"})
+            registry = filler_pack.FillerPackRegistry(
+                Path(tmp) / "test-member" / "filler-packs"
+            )
+            service = voice_activation.VoiceActivationService(
+                config, FakeCatalog(), registry, member_id="test-member",
+                synthesizer=synth,
+                inference_contract_version=fish_tts_contract.inference_contract_version,
+                engine_truth=lambda: "fish",
+            )
+            cg._voice_activation_service = service
+
+            def http_filler():
+                with mock.patch.object(cg, "CONFIG", config):
+                    return self.request_raw("GET", "/filler", headers=auth)
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro"}):
+                service.activate({
+                    "catalog_id": voice_catalog.make_catalog_id("all", "new-voice", "v1"),
+                    "filler_policy": "require_matching",
+                }, "1")
+                old_pack = config.get()["active_pack_id"]
+                self.assertEqual(
+                    registry.inspect(old_pack)["inference_contract_version"],
+                    "fish-tts-v1-s2.1-pro",
+                )
+                self.assertTrue(service.filler_audio()["audio"])
+            first_synth_calls = synth.call_count
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": ""}):
+                target = service._voice_from_config(config.get())
+                self.assertIsNone(service._matching_pack(target))
+                resolved = registry.resolve(
+                    old_pack, active_provider="fish", active_reference_id="new-voice",
+                    expected_contract_version=fish_tts_contract.inference_contract_version(),
+                )
+                self.assertEqual((resolved["status"], resolved["reason"]), ("stale", "contract"))
+                self.assertEqual(service.filler_audio(), {"status": "stale", "audio": None})
+                self.assertEqual(service.state()["filler"]["effective_status"], "stale")
+                status, _headers, body = http_filler()
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(body)["filler_effective_status"], "stale")
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro-free"}):
+                self.assertEqual(service.filler_audio(), {"status": "unavailable", "audio": None})
+                status, _headers, body = http_filler()
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(body)["filler_effective_status"], "unavailable")
+
+            # Rolling FISH_MODEL back re-serves the pack made under that model.
+            with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro"}):
+                self.assertEqual(service.filler_audio()["status"], "ready")
+                status, headers, body = http_filler()
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "audio/mpeg")
+            self.assertEqual(synth.call_count, first_synth_calls)
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": ""}):
+                service.regenerate()
+                new_pack = config.get()["active_pack_id"]
+                self.assertNotEqual(new_pack, old_pack)
+                self.assertGreater(synth.call_count, first_synth_calls)
+                self.assertEqual(
+                    registry.inspect(new_pack)["inference_contract_version"],
+                    "fish-tts-v1-s3-pro",
+                )
+                self.assertEqual(service.filler_audio()["status"], "ready")
+                status, _headers, _body = http_filler()
+                self.assertEqual(status, 200)
+
+    def test_invalid_fish_model_keeps_state_texts_and_rollback_truthful_over_http(self):
+        auth = {"Authorization": "Bearer member-secret"}
+        for bad in ("s2.1-pro-free", "totally-wrong"):
+            with self.subTest(fish_model=bad), \
+                    tempfile.TemporaryDirectory(prefix="invalid-fish-model-") as tmp, \
+                    mock.patch.dict(os.environ, {"CATY_CONFIG_DIR": tmp, "FISH_MODEL": ""}):
+                config = CountingConfig({"voice_id": "old-voice"})
+                registry = FakeRegistry(Path(tmp) / "test-member" / "filler-packs")
+                service = voice_activation.VoiceActivationService(
+                    config, FakeCatalog(), registry, member_id="test-member",
+                    synthesizer=lambda _text, _reference: b"ID3audio",
+                    inference_contract_version=fish_tts_contract.inference_contract_version,
+                    engine_truth=lambda: "fish",
+                )
+                cg._voice_activation_service = service
+                for version, ref in (("1", "voice-a"), ("2", "voice-b")):
+                    service.activate({
+                        "catalog_id": voice_catalog.make_catalog_id("all", ref, "v1"),
+                        "filler_policy": "require_matching",
+                    }, version)
+                self.assertEqual(config.get()["lkg_voice_reference_id"], "voice-a")
+                lkg_pack = config.get()["lkg_pack_id"]
+                self.assertTrue(lkg_pack)
+                writes = config.write_count
+
+                os.environ["FISH_MODEL"] = bad
+                with mock.patch.object(cg, "CONFIG", config):
+                    status, state = self.request("GET", "/tts/voice-state", headers=auth)
+                    self.assertEqual(status, 200)
+                    self.assertIsNone(state["inference_contract_version"])
+                    self.assertEqual(state["inference_contract_error"], "fish_model_invalid")
+                    self.assertEqual(state["filler"]["effective_status"], "unavailable")
+                    self.assertEqual(state["active"]["reference_id"], "voice-b")
+
+                    status, texts = self.request("GET", "/fillers:texts", headers=auth)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(texts["ok"])
+                    self.assertFalse(texts["text_stale"])
+
+                    status, body = self.request(
+                        "POST", "/tts/voice-activations", {"action": "rollback"},
+                        headers={**auth, "If-Match": "3"},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["action"], "rolled_back")
+                    self.assertEqual(body["state"]["active"]["reference_id"], "voice-a")
+                    self.assertEqual(body["state"]["config_version"], 4)
+                    self.assertIsNone(body["state"]["inference_contract_version"])
+                    self.assertEqual(
+                        body["state"]["inference_contract_error"], "fish_model_invalid"
+                    )
+                    self.assertEqual(
+                        body["state"]["filler"]["effective_status"], "unavailable"
+                    )
+                    self.assertEqual(config.write_count, writes + 1)
+                    self.assertEqual(config.get()["voice_reference_id"], "voice-a")
+                    self.assertEqual(config.get()["active_pack_id"], lkg_pack)
+
+                    status, _headers, raw = self.request_raw("GET", "/filler", headers=auth)
+                    self.assertEqual(status, 404)
+                    self.assertEqual(
+                        json.loads(raw)["filler_effective_status"], "unavailable"
+                    )
+
+                os.environ["FISH_MODEL"] = ""
+                healthy = service.state()
+                self.assertEqual(healthy["inference_contract_version"], "fish-tts-v1-s3-pro")
+                self.assertIsNone(healthy["inference_contract_error"])
+                self.assertEqual(healthy["filler"]["effective_status"], "ready")
+
+    def test_rollback_to_older_model_lkg_pack_succeeds_and_reports_stale(self):
+        auth = {"Authorization": "Bearer member-secret"}
+        with tempfile.TemporaryDirectory(prefix="older-model-lkg-") as tmp, \
+                mock.patch.dict(os.environ, {"CATY_CONFIG_DIR": tmp, "FISH_MODEL": "s2.1-pro"}):
+            config = CountingConfig({"voice_id": "old-voice"})
+            registry = FakeRegistry(Path(tmp) / "test-member" / "filler-packs")
+            service = voice_activation.VoiceActivationService(
+                config, FakeCatalog(), registry, member_id="test-member",
+                synthesizer=lambda _text, _reference: b"ID3audio",
+                inference_contract_version=fish_tts_contract.inference_contract_version,
+                engine_truth=lambda: "fish",
+            )
+            cg._voice_activation_service = service
+            for version, ref, model in (("1", "voice-a", "s2.1-pro"), ("2", "voice-b", "")):
+                os.environ["FISH_MODEL"] = model
+                service.activate({
+                    "catalog_id": voice_catalog.make_catalog_id("all", ref, "v1"),
+                    "filler_policy": "require_matching",
+                }, version)
+            lkg_pack = config.get()["lkg_pack_id"]
+            self.assertEqual(
+                registry.packs[lkg_pack]["inference_contract_version"], "fish-tts-v1-s2.1-pro"
+            )
+
+            with mock.patch.dict(os.environ, {"FISH_MODEL": "s2.1-pro"}):
+                self.assertTrue(service.state()["last_known_good"]["pack_available"])
+            lkg = service.state()["last_known_good"]
+            self.assertEqual(
+                lkg, {"available": True, "voice_available": True, "pack_available": False}
+            )
+
+            with mock.patch.object(cg, "CONFIG", config):
+                status, body = self.request(
+                    "POST", "/tts/voice-activations", {"action": "rollback"},
+                    headers={**auth, "If-Match": "3"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(body["action"], "rolled_back")
+                self.assertEqual(body["state"]["active"]["reference_id"], "voice-a")
+                self.assertEqual(body["state"]["filler"]["effective_status"], "stale")
+                self.assertEqual(config.get()["active_pack_id"], lkg_pack)
+
+                status, _headers, raw = self.request_raw("GET", "/filler", headers=auth)
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(raw)["filler_effective_status"], "stale")
 
     def test_filler_kind_http_empty_stale_unavailable_and_auth_shapes(self):
         auth = {"Authorization": "Bearer member-secret"}
